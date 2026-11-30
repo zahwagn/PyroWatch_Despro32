@@ -1,20 +1,13 @@
-"""Analisis skenario dan rekomendasi tindakan mitigasi yang spesifik untuk petugas.
-
-Rekomendasi disusun dari: skenario hasil klasifikasi ML, probabilitas eskalasi,
-komponen pendorong FRI (gas/suhu/kelembapan), proyeksi komponen 15 menit, arah &
-kecepatan angin, serta kualitas data. Dua kondisi dengan FRI yang sama dapat
-menghasilkan rekomendasi yang berbeda bila komposisi komponennya berbeda.
-
-Semua jarak/radius/laju rambat adalah estimasi heuristik untuk penentuan prioritas
-dan HARUS dikalibrasi dengan observasi lapangan. Keputusan pemadaman/evakuasi tetap
-mengikuti SOP pengendalian karhutla dan konfirmasi petugas.
-"""
+# analisis pendorong FRI, estimasi rambat, dan rekomendasi tindakan
+# jarak, radius, dan laju rambat adalah estimasi heuristik
 import numpy as np
 
 import pyro_core as core
 
 SAMPLING = {'Low': 'sesuai siklus normal (deep sleep)', 'Moderate': '5 menit', 'High': '1 menit', 'Extreme': '30 detik'}
 PHASE_NOW, PHASE_NEXT, PHASE_AFTER = 'SEGERA (0–15 menit)', 'LANJUTAN (15–60 menit)', 'PASCA / PEMANTAUAN'
+LEVEL_ORDER = ['Low', 'Moderate', 'High', 'Extreme']
+PRIORITY_MIN_LEVEL = {'URGENT': 'Extreme', 'ELEVATED': 'High', 'WATCH': 'Moderate', 'DATA_CHECK': 'Moderate'}
 
 
 def _fmt(v, nd=1, unit=''):
@@ -26,9 +19,11 @@ def drivers_analysis(feats, reported_fri):
     valid = {k: v for k, v in contrib.items() if np.isfinite(v)}
     dominant = max(valid, key=valid.get) if valid else None
     gas_source = None
-    if np.isfinite(feats['f_co']) and np.isfinite(feats['f_ch4']) and feats['f_gas'] > 0.05:
-        gas_source = 'CO (MQ-7)' if feats['f_co'] >= feats['f_ch4'] else 'CH4/hidrokarbon (MQ-2)'
-    weather = (feats['c_temp'] or 0) + (feats['c_hum'] or 0)
+    f_co = feats['f_co'] if np.isfinite(feats['f_co']) else -1.0
+    f_ch4 = feats['f_ch4'] if np.isfinite(feats['f_ch4']) else -1.0
+    if np.isfinite(feats['f_gas']) and feats['f_gas'] > 0.05:
+        gas_source = 'CO (MQ-7)' if f_co >= f_ch4 else 'CH4/hidrokarbon (MQ-2)'
+    weather = sum(v for v in (feats['c_temp'], feats['c_hum']) if np.isfinite(v))
     residual = reported_fri - feats['fri_wsm'] if np.isfinite(reported_fri) and np.isfinite(feats['fri_wsm']) else np.nan
     total = sum(valid.values()) or 1.0
     notes = []
@@ -39,12 +34,12 @@ def drivers_analysis(feats, reported_fri):
     if np.isfinite(feats['c_gas']) and feats['c_gas'] >= 0.15:
         if gas_source and gas_source.startswith('CH4') and co_low:
             notes.append(f'Gas menyumbang {feats["c_gas"]:.2f} poin ({feats["c_gas"] / total:.0%}) dari FRI, tetapi hanya dari '
-                         f'CH4 ({feats["ch4"]:.0f} ppm) sementara CO {feats["co"]:.0f} ppm < {core.CO_WARNING_PPM:.0f} ppm; '
+                         f'CH4 ({_fmt(feats["ch4"], 0)} ppm) sementara CO {_fmt(feats["co"], 0)} ppm < {core.CO_WARNING_PPM:.0f} ppm; '
                          f'smoldering gambut selalu menghasilkan CO, sehingga pola ini lebih mengarah ke gangguan sensor '
                          f'MQ-2 atau sumber hidrokarbon non-kebakaran.')
         else:
             notes.append(f'Gas pembakaran menyumbang {feats["c_gas"]:.2f} poin ({feats["c_gas"] / total:.0%}) dari FRI, '
-                         f'sumber dominan {gas_source}; ini bukti fisik langsung kemungkinan smoldering.')
+                         f'sumber dominan {gas_source or "tidak diketahui"}; ini bukti fisik langsung kemungkinan smoldering.')
     if np.isfinite(residual) and abs(residual) >= 0.05:
         notes.append(f'FRI dari node ({reported_fri:.2f}) berbeda {residual:+.2f} dari rumus WSM proposal '
                      f'({feats["fri_wsm"]:.2f}); periksa versi firmware/faktor angin di node.')
@@ -83,7 +78,7 @@ def spread_estimate(scenario, feats, wind_from_deg, reported_spread_cmph, p_surf
         out.update({'mode': 'smoldering bawah permukaan', 'rate_cmph': round(float(rate), 2),
                     'rate_m_per_min': round(float(rate) / 6000, 5),
                     'distance_m': {'6h': round(rate * 6 / 100, 2), '24h': round(rate * 24 / 100, 2)},
-                    # sumber gas berada di hulu angin dari node: radius pencarian bertambah dengan angin
+                    # sumber gas di hulu angin, radius bertambah dengan angin
                     'inspection_radius_m': int(np.clip(50 + 30 * wind, 50, 300)),
                     'direction_confidence': 'rendah (rambat bawah tanah dipengaruhi kadar air gambut, bukan angin)'})
     else:
@@ -106,8 +101,14 @@ def _ppe(co):
     return 'APD standar pemadam (helm, kacamata, sarung tangan, sepatu boot) dan masker partikel.'
 
 
+def _sampling_level(level, priority):
+    base = LEVEL_ORDER.index(level) if level in LEVEL_ORDER else 1
+    floor = LEVEL_ORDER.index(PRIORITY_MIN_LEVEL.get(priority, 'Low'))
+    return LEVEL_ORDER[max(base, floor)]
+
+
 def recommend(ctx):
-    """ctx: dict hasil analisis (lihat predict.analyze)."""
+    # ctx dari predict.analyze
     sc = ctx['scenario']
     feats = ctx['features']
     level = ctx['current_fri_level']
@@ -128,7 +129,7 @@ def recommend(ctx):
     co_slope, ch4_slope = feats['slope_co'], feats['slope_ch4']
     co15 = proj.get('co')
 
-    # ---------------- prioritas
+    # prioritas
     if sc in ('WIND_DRIVEN_FIRE', 'ACTIVE_SMOLDERING') or p_ext >= 0.5 or (np.isfinite(fri) and fri >= 0.8):
         priority = 'URGENT'
     elif sc == 'EARLY_SMOLDERING' or p_high >= 0.5 or (np.isfinite(fri) and fri >= 0.6):
@@ -139,13 +140,13 @@ def recommend(ctx):
         priority = 'WATCH'
     else:
         priority = 'ROUTINE'
-    # pengaman: anomali sensor tidak boleh menurunkan prioritas bila CO kritis dan menetap
+    # anomali sensor tidak menurunkan prioritas bila CO kritis dan menetap
     critical_override = (sc == 'SENSOR_ANOMALY' and np.isfinite(co) and co >= core.CO_CRITICAL_PPM
                          and feats['co_persist'] >= 0.6)
     if critical_override:
         priority = 'ELEVATED'
 
-    # ---------------- aksi spesifik per skenario
+    # aksi per skenario
     if sc == 'NORMAL':
         add(PHASE_NOW, 'monitoring', f'Pertahankan interval sampling {SAMPLING["Low"]}.',
             f'FRI {fri:.2f}, CO {_fmt(co, 0)} ppm, kelembapan {_fmt(hum, 0)}% — tidak ada pemicu.')
@@ -267,7 +268,7 @@ def recommend(ctx):
         'scenario': sc,
         **legacy,
         'action_plan': plan,
-        'sampling_interval': SAMPLING.get(level if priority != 'URGENT' else 'Extreme', SAMPLING['Moderate']),
+        'sampling_interval': SAMPLING[_sampling_level(level, priority)],
         'source_search_sector': src,
         'threat_sector': threat,
         'inspection_radius_m': radius,

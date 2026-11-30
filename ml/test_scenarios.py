@@ -1,9 +1,5 @@
-"""Uji perilaku model: FRI serupa, komposisi/tren berbeda -> analisis berbeda.
-
-Jalankan:  PYROWATCH_DB=/tidak/ada python test_scenarios.py
-Setiap kasus mengirim 10 pembacaan (interval 1 menit) ke analyze() sehingga
-buffer riwayat terisi, lalu mencetak hasil analisis pembacaan terakhir.
-"""
+# uji perilaku model: FRI serupa, komposisi dan tren berbeda
+# jalankan: PYROWATCH_DB=/tidak/ada python test_scenarios.py
 import math
 import os
 from datetime import datetime, timedelta, timezone

@@ -1,20 +1,9 @@
-"""Training model PyroWatch: klasifikasi skenario + prediksi eskalasi & komponen.
-
-Model yang dilatih (HistGradientBoosting, scikit-learn):
-  1. scenario      : klasifikasi skenario fisik (NORMAL, FUEL_DRYING, EARLY_SMOLDERING,
-                     ACTIVE_SMOLDERING, WIND_DRIVEN_FIRE, DECAYING, SENSOR_ANOMALY)
-  2. high_30m      : probabilitas FRI mencapai >= 0,6 (High) dalam 30 menit
-  3. extreme_30m   : probabilitas FRI mencapai >= 0,8 (Extreme) dalam 30 menit
-  4. fri_delta_{15,30}_{q10,q50,q90}: perubahan FRI (bukan skor FRI kedua) + rentang
-  5. {co,ch4,temp,hum,wind}_delta_15 : proyeksi tiap komponen sensor 15 menit
-
-Data latih = skenario fisik sintetis (scenario_sim.py) + data historis nyata dari
-SQLite (sensor_readings) untuk target regresi/eskalasi. Evaluasi memakai holdout
-per-deret (bukan per-baris) dan dibandingkan dengan baseline persistence.
-"""
+# training model: skenario, eskalasi 30 menit, perubahan FRI, proyeksi komponen 15 menit
+# data: skenario sintetis + sensor_readings nyata (tanpa data simulasi)
 import os
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import joblib
@@ -35,7 +24,7 @@ MODEL_VERSION = 'pyrowatch-scenario-hgb-v4'
 N_SEQUENCES = int(os.getenv('PYROWATCH_SIM_SEQUENCES', '700'))
 SEED = 42
 HORIZONS = (15, 30)
-REAL_WEIGHT = 3.0   # data nyata diberi bobot lebih besar daripada data sintetis
+REAL_WEIGHT = 3.0   # bobot data nyata
 
 
 def _point(series, i):
@@ -63,13 +52,13 @@ def synthetic_dataset():
         fri = np.array([core.fri_wsm(s['temp'][i], s['hum'][i], s['co'][i], s['ch4'][i]) for i in range(n)])
         for t in range(int(core.TREND_WINDOW_MIN), n - 31, 2):
             history = []
-            if rng.random() > 0.2:   # 20% sampel dilatih tanpa riwayat (node baru / data putus)
+            if rng.random() > 0.2:   # 20% sampel tanpa riwayat
                 keep = rng.uniform(0.3, 1.0)
                 for i in range(t - int(core.TREND_WINDOW_MIN), t):
                     if rng.random() < keep:
                         history.append((float(t - i), _point(s, i)))
             current = _point(s, t)
-            if rng.random() < 0.05:   # anemometer hilang / tidak valid
+            if rng.random() < 0.05:   # anemometer hilang
                 current['wind'] = np.nan
                 history = [(m, {**h, 'wind': np.nan}) for m, h in history]
             feats = core.build_features(current, history)
@@ -82,11 +71,14 @@ def synthetic_dataset():
 
 def real_dataset():
     if not DB_PATH.exists():
-        print(f'[INFO] Database {DB_PATH} tidak ditemukan; training hanya memakai data skenario.')
+        print(f'[INFO] Database {DB_PATH} tidak ditemukan, training hanya memakai data skenario')
         return pd.DataFrame()
-    with sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True) as con:
-        df = pd.read_sql_query('SELECT node_id,timestamp,co,ch4,temp,hum,wind_speed_sensor,wind_speed '
-                               'FROM sensor_readings', con)
+    # data simulasi Node-RED tidak dipakai sebagai data nyata
+    with closing(sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True)) as con:
+        df = pd.read_sql_query("SELECT node_id,timestamp,co,ch4,temp,hum,wind_speed_sensor,wind_speed "
+                               "FROM sensor_readings "
+                               "WHERE node_id NOT LIKE 'PYROWATCH_SIM%' "
+                               "AND COALESCE(spread_model, '') <> 'SIMULATION_ONLY'", con)
     df['timestamp'] = pd.to_datetime(df['timestamp'], errors='coerce', utc=True)
     df = df.dropna(subset=['node_id', 'timestamp'])
     for c in ('co', 'ch4', 'temp', 'hum', 'wind_speed_sensor', 'wind_speed'):
@@ -100,12 +92,11 @@ def real_dataset():
             continue
         times = m.index
         vals = {k: m[k].to_numpy() for k in m.columns}
-        vals['wind'] = np.nan_to_num(vals['wind'], nan=0.0)
         fri = np.array([core.fri_wsm(vals['temp'][i], vals['hum'][i], vals['co'][i], vals['ch4'][i]) for i in range(len(m))])
         for t in range(len(m)):
             now = times[t]
             idx = {}
-            for h in (*HORIZONS, ):
+            for h in HORIZONS:
                 j = times.searchsorted(now + pd.Timedelta(minutes=h))
                 if j < len(times) and abs(times[j] - (now + pd.Timedelta(minutes=h))) <= pd.Timedelta(minutes=2):
                     idx[h] = j
@@ -125,14 +116,16 @@ def real_dataset():
             row.update({'scenario': None, 'group': f'real-{node}-{now.date()}', 'source': 'real'})
             rows.append(row)
     out = pd.DataFrame(rows)
-    print(f'[INFO] Data historis nyata: {len(out)} sampel berlabel horizon 15/30 menit.')
+    print(f'[INFO] Data historis nyata: {len(out)} sampel berlabel horizon 15/30 menit')
     return out
 
 
 def split_groups(ds, test_ratio=0.2):
     groups = ds['group'].unique()
+    if len(groups) < 2:
+        raise SystemExit('Data latih terlalu sedikit untuk split train/test')
     rng = np.random.default_rng(SEED)
-    test = set(rng.choice(groups, size=max(1, int(len(groups) * test_ratio)), replace=False))
+    test = set(rng.choice(groups, size=min(len(groups) - 1, max(1, int(len(groups) * test_ratio))), replace=False))
     mask = ds['group'].isin(test)
     return ds[~mask], ds[mask]
 
@@ -162,7 +155,7 @@ def main():
     X_cols = core.FEATURES
     models, metrics = {}, {}
 
-    # 1) Klasifikasi skenario (hanya sampel yang memiliki label skenario)
+    # klasifikasi skenario
     tr_s, te_s = train.dropna(subset=['scenario']), test.dropna(subset=['scenario'])
     m = clf().fit(tr_s[X_cols], tr_s['scenario'])
     pred = m.predict(te_s[X_cols])
@@ -175,18 +168,18 @@ def main():
     }
     models['scenario'] = clf().fit(ds.dropna(subset=['scenario'])[X_cols], ds.dropna(subset=['scenario'])['scenario'])
 
-    # 2) Probabilitas eskalasi
+    # probabilitas eskalasi
     for key in ('high_30m', 'extreme_30m'):
         m = clf().fit(train[X_cols], train[key], sample_weight=weights(train))
         p = m.predict_proba(test[X_cols])[:, 1]
         auc = float(roc_auc_score(test[key], p)) if test[key].nunique() > 1 else None
-        # baseline: FRI saat ini sebagai skor
+        # baseline FRI saat ini
         base_auc = float(roc_auc_score(test[key], test['fri_wsm'])) if test[key].nunique() > 1 else None
         metrics[key] = {'auc': auc, 'baseline_auc_current_fri': base_auc,
                         'positive_rate_test': float(test[key].mean())}
         models[key] = clf().fit(ds[X_cols], ds[key], sample_weight=weights(ds))
 
-    # 3) Perubahan FRI + rentang (quantile)
+    # perubahan FRI dan rentang kuantil
     for h in HORIZONS:
         target = f'fri_delta_{h}'
         tr, te = train.dropna(subset=[target]), test.dropna(subset=[target])
@@ -207,7 +200,7 @@ def main():
         for q in (0.1, 0.9):
             models[f'{target}_q{int(q * 100)}'] = reg(q).fit(ds.dropna(subset=[target])[X_cols], ds.dropna(subset=[target])[target])
 
-    # 4) Proyeksi komponen sensor 15 menit
+    # proyeksi komponen 15 menit
     for k in ('co', 'ch4', 'temp', 'hum', 'wind'):
         target = f'{k}_delta_15'
         tr, te = train.dropna(subset=[target]), test.dropna(subset=[target])
@@ -226,7 +219,7 @@ def main():
         'scenario_labels': core.SCENARIOS, 'model_version': MODEL_VERSION,
         'sklearn_version': sklearn.__version__, 'horizons': list(HORIZONS),
         'training_rows': {'synthetic': int(len(syn)), 'real': int(len(real))},
-        'trained_at': pd.Timestamp.utcnow().isoformat(),
+        'trained_at': pd.Timestamp.now(tz='UTC').isoformat(),
     }
     joblib.dump(payload, MODEL_PATH, compress=3)
     print('Training selesai:', MODEL_PATH, f'({MODEL_PATH.stat().st_size / 1e6:.1f} MB)')

@@ -7,6 +7,14 @@
 node-red/data/*.backup
 node-red/data/flows*.json
 node-red/data/.flows*.json.backup
+node-red/data/.config.runtime.json
+node-red/data/.config.users.json
+node-red/data/.npm/
+node-red/data/node_modules/
+
+# Mosquitto
+mosquitto/config/passwd.*
+mosquitto/data/
 
 # SQLite database
 *.db
@@ -23,11 +31,6 @@ node_modules/
 # Mosquitto logs
 mosquitto/log/
 *.log
-
-# Environment
-.env
-.env.*
-!.env.example
 
 # Python
 __pycache__/

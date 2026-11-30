@@ -1,20 +1,6 @@
-"""Inti bersama PyroWatch ML: rumus FRI (WSM proposal), normalisasi, dan fitur.
-
-Modul ini dipakai oleh train.py, scenario_sim.py, dan predict.py agar fitur
-saat training dan saat inferensi dihitung dengan fungsi yang sama persis.
-
-Rumus FRI (Proposal Bab 4.2.3):
-    f(T)  = (T - 25) / (55 - 25)              -> clip 0..1
-    f(H)  = (90 - H) / (90 - 30)              -> clip 0..1 (inversi)
-    f(CO) = CO / 200 ppm, f(CH4) = CH4 / 1000 ppm, f(G) = max(f(CO), f(CH4))
-    FRI   = 0.3 f(T) + 0.2 f(H) + 0.5 f(G)
-
-Catatan penting dari rumus ini: tanpa gas, kontribusi cuaca maksimal hanya
-0.3 + 0.2 = 0.5 (Moderate). FRI >= 0.6 (High) PASTI membutuhkan sinyal gas.
-Karena itu nilai FRI yang sama bisa berasal dari skenario fisik yang berbeda,
-dan model menganalisis komposisi komponennya, bukan hanya angka FRI.
-"""
-import math
+# inti bersama ML: rumus FRI WSM, normalisasi, fitur
+# f(T) = (T - 25) / 30, f(H) = (90 - H) / 60, f(G) = max(CO / 200, CH4 / 1000)
+# FRI = 0.3 f(T) + 0.2 f(H) + 0.5 f(G)
 import numpy as np
 
 W_TEMP, W_HUM, W_GAS = 0.3, 0.2, 0.5
@@ -22,13 +8,12 @@ T_MIN, T_MAX = 25.0, 55.0
 H_MIN, H_MAX = 30.0, 90.0
 CO_MAX, CH4_MAX = 200.0, 1000.0
 
-CO_WARNING_PPM = 35.0       # proposal: peringatan aktif
-CO_SMOLDER_PPM = 50.0       # proposal: indikator smoldering bawah permukaan
-CO_CRITICAL_PPM = 200.0     # proposal: alarm kritis
-CO_IDLH_PPM = 1200.0        # NIOSH IDLH CO
+CO_WARNING_PPM = 35.0       # ambang peringatan
+CO_SMOLDER_PPM = 50.0       # indikator smoldering
+CO_CRITICAL_PPM = 200.0     # alarm kritis
+CO_IDLH_PPM = 1200.0        # NIOSH IDLH
 
-TREND_WINDOW_MIN = 15.0     # jendela riwayat untuk menghitung tren
-FRI_LEVELS = [(0.4, 'Low'), (0.6, 'Moderate'), (0.8, 'High'), (math.inf, 'Extreme')]
+TREND_WINDOW_MIN = 15.0     # jendela tren (menit)
 
 SCENARIOS = {
     'NORMAL': 'Kondisi normal',
@@ -82,11 +67,15 @@ def fri_wsm(temp, hum, co, ch4):
 
 
 def classify_fri(value):
+    # batas kelas sama dengan Node-RED
     if value is None or not np.isfinite(value):
         return 'Unknown'
-    for limit, name in FRI_LEVELS:
-        if value < limit:
-            return name
+    if value < 0.4:
+        return 'Low'
+    if value <= 0.6:
+        return 'Moderate'
+    if value <= 0.8:
+        return 'High'
     return 'Extreme'
 
 
@@ -103,12 +92,8 @@ def _slope(t_min, values):
 
 
 def build_features(current, history=None):
-    """Hitung vektor fitur.
-
-    current : dict dengan co, ch4, temp, hum, wind (wind = kecepatan anemometer m/s)
-    history : list of (minutes_before_now >= 0, dict) untuk pembacaan SEBELUM current
-              dalam jendela TREND_WINDOW_MIN. Boleh kosong.
-    """
+    # current: dict co, ch4, temp, hum, wind (m/s)
+    # history: list (menit_sebelum, dict) dalam jendela tren
     co, ch4 = num(current.get('co')), num(current.get('ch4'))
     temp, hum = num(current.get('temp')), num(current.get('hum'))
     wind = num(current.get('wind'))
@@ -141,7 +126,7 @@ def build_features(current, history=None):
             'slope_temp': _slope(t, a_t), 'slope_hum': _slope(t, a_h),
             'slope_fri': _slope(t, a_fri), 'slope_wind': _slope(t, a_w),
             'co_rel_std': float(np.nanstd(a_co) / (co_mean + 10.0)) if np.isfinite(co_mean) else 0.0,
-            'co_persist': float(np.nanmean(a_co >= CO_WARNING_PPM)) if np.isfinite(a_co).any() else 0.0,
+            'co_persist': float(np.mean(a_co[np.isfinite(a_co)] >= CO_WARNING_PPM)) if np.isfinite(a_co).any() else 0.0,
             'co_jump': float(co - np.nanmedian(prev_co)) if np.isfinite(co) and np.isfinite(prev_co).any() else 0.0,
             'ch4_jump': float(ch4 - np.nanmedian(prev_ch4)) if np.isfinite(ch4) and np.isfinite(prev_ch4).any() else 0.0,
             'fri_max_window': float(np.nanmax(a_fri)) if np.isfinite(a_fri).any() else fri,
@@ -161,7 +146,7 @@ def feature_row(feats):
     return [feats.get(c, np.nan) for c in FEATURES]
 
 
-# ---------------------------------------------------------------- arah angin
+# arah angin
 COMPASS_16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW']
 COMPASS_ID = {'N': 'Utara', 'NE': 'Timur Laut', 'E': 'Timur', 'SE': 'Tenggara', 'S': 'Selatan',
               'SW': 'Barat Daya', 'W': 'Barat', 'NW': 'Barat Laut'}

@@ -1,26 +1,11 @@
-"""PyroWatch ML API — prediksi eskalasi dan analisis skenario kebakaran gambut.
-
-Endpoint:
-  GET  /health            status model
-  GET  /model-info        metrik evaluasi model
-  POST /predict-forecast  (kompatibel dengan flow Node-RED lama)
-  POST /analyze           alias /predict-forecast
-
-Perbedaan dengan versi sebelumnya:
-  * Tidak lagi menampilkan "FRI prediksi" kedua yang redundan dengan FRI sensor.
-    Output utama adalah SKENARIO (mengapa FRI bernilai sekian), PROBABILITAS
-    ESKALASI ke High/Extreme dalam 30 menit + perkiraan waktu (ETA), perubahan FRI
-    dengan rentang ketidakpastian, dan proyeksi tiap komponen sensor.
-  * Model memakai tren 15 menit terakhir (dibaca dari SQLite + buffer memori),
-    sehingga FRI yang sama dengan komposisi/tren berbeda menghasilkan prediksi berbeda.
-  * Rekomendasi tindakan detail per fase waktu, sektor pencarian sumber (hulu angin),
-    sektor ancaman (hilir angin), radius pemeriksaan, APD, dan interval sampling.
-"""
+# API ML PyroWatch: skenario, eskalasi 30 menit, rekomendasi
+# GET /health, GET /model-info, POST /predict-forecast, POST /analyze
 import json
 import os
 import sqlite3
 import threading
-from collections import defaultdict, deque
+from collections import deque
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,11 +25,12 @@ MODEL_PATH = MODEL_DIR / 'forecast_models.pkl'
 DB_PATH = Path(os.getenv('PYROWATCH_DB', '/data/pyrowatch1.db'))
 HOST, PORT = '0.0.0.0', int(os.getenv('PORT', '5000'))
 bundle = None
-_buffers = defaultdict(lambda: deque(maxlen=600))
+MAX_NODES = 256             # batas jumlah node di buffer memori
+_buffers = {}
 _lock = threading.Lock()
 
 
-# ------------------------------------------------------------------ model
+# model
 def load_model():
     global bundle
     candidate = None
@@ -52,14 +38,14 @@ def load_model():
         try:
             candidate = joblib.load(MODEL_PATH)
         except Exception as exc:  # pickle tidak kompatibel
-            print('[WARN] Gagal memuat model:', exc)
-    if (candidate is None or 'scenario' not in candidate.get('models', {})
+            print('[WARN] Gagal memuat model:', exc, flush=True)
+    if (not isinstance(candidate, dict) or 'scenario' not in candidate.get('models', {})
             or candidate.get('sklearn_version') != sklearn.__version__):
-        print('[INFO] Model tidak ada / versi lama / beda versi scikit-learn -> training ulang otomatis.')
+        print('[INFO] Model tidak ada / versi lama / beda versi scikit-learn, training ulang otomatis', flush=True)
         import train
         candidate = train.main()
     bundle = candidate
-    print('Loaded:', bundle.get('model_version'), 'trained_at:', bundle.get('trained_at'))
+    print('Loaded:', bundle.get('model_version'), 'trained_at:', bundle.get('trained_at'), flush=True)
 
 
 def _predict(key, X):
@@ -76,18 +62,21 @@ def _proba(key, X):
     return float(p[classes.index(1)]) if 1 in classes else 0.0
 
 
-# ------------------------------------------------------------------ riwayat
+# riwayat
 def timestamp_of(data):
     raw = data.get('timestamp')
     if not raw:
         return datetime.now(timezone.utc)
-    stamp = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+    try:
+        stamp = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+    except ValueError:
+        raise ValueError(f'timestamp tidak valid: {raw}') from None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return stamp.astimezone(timezone.utc)
 
 
-MAX_PLAUSIBLE_WIND = 25.0  # m/s; di atas ini kemungkinan salah satuan (km/jam) atau sensor rusak
+MAX_PLAUSIBLE_WIND = 25.0  # m/s, di atas ini kemungkinan salah satuan atau anemometer rusak
 
 
 def _raw_wind(d):
@@ -111,7 +100,7 @@ def load_history(node_id, ts):
     points = {}
     if node_id and DB_PATH.exists():
         try:
-            with sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True, timeout=2) as con:
+            with closing(sqlite3.connect(f'file:{DB_PATH}?mode=ro', uri=True, timeout=2)) as con:
                 rows = con.execute(
                     'SELECT timestamp,co,ch4,temp,hum,wind_speed_sensor,wind_speed FROM sensor_readings '
                     'WHERE node_id=? AND timestamp>=? AND timestamp<? ORDER BY timestamp',
@@ -121,9 +110,9 @@ def load_history(node_id, ts):
                 points[round(t.timestamp())] = (t, _reading({'co': r[1], 'ch4': r[2], 'temp': r[3], 'hum': r[4],
                                                              'wind_speed_sensor': r[5], 'wind_speed': r[6]}))
         except Exception as exc:
-            print('[WARN] Riwayat DB tidak terbaca:', exc)
+            print('[WARN] Riwayat DB tidak terbaca:', exc, flush=True)
     with _lock:
-        for t, rd in _buffers[node_id]:
+        for t, rd in list(_buffers.get(node_id, ())):
             if start <= t < ts:
                 points.setdefault(round(t.timestamp()), (t, rd))
     hist = []
@@ -136,12 +125,16 @@ def load_history(node_id, ts):
 
 def remember(node_id, ts, reading):
     with _lock:
-        buf = _buffers[node_id]
+        buf = _buffers.get(node_id)
+        if buf is None:
+            if len(_buffers) >= MAX_NODES:
+                _buffers.pop(next(iter(_buffers)))
+            buf = _buffers[node_id] = deque(maxlen=600)
         if not buf or buf[-1][0] < ts:
             buf.append((ts, reading))
 
 
-# ------------------------------------------------------------------ analisis
+# analisis
 def _trend(d15):
     if d15 is None:
         return 'UNKNOWN'
@@ -167,15 +160,19 @@ def _eta_to(threshold, fri, d15, d30, slope):
 
 def analyze(data):
     if bundle is None:
-        raise RuntimeError('Model belum dimuat.')
+        raise RuntimeError('Model belum dimuat')
     ts = timestamp_of(data)
     node = data.get('node_id')
+    if node is not None and not isinstance(node, str):
+        node = str(node)
     current = _reading(data)
     history = load_history(node, ts)
     feats = core.build_features(current, history)
     remember(node, ts, current)
 
     reported_fri = num(data.get('fri'))
+    if np.isfinite(reported_fri):
+        reported_fri = float(np.clip(reported_fri, 0.0, 1.0))
     fri = reported_fri if np.isfinite(reported_fri) else feats['fri_wsm']
     if not np.isfinite(fri):
         return {'forecast_status': 'INSUFFICIENT_INPUTS', 'node_id': node, 'sample_timestamp': ts.isoformat(),
@@ -184,26 +181,26 @@ def analyze(data):
                                 'Periksa koneksi sensor dan payload LoRa.',
                 'highlights': [], 'recommendations': None, 'input_status': 'MISSING_SENSOR_VALUES',
                 'forecast_model_version': bundle.get('model_version')}
-    # Pakai level dari Node-RED bila ada, agar batas kelas (<=0,6 / <=0,8) sama persis dengan dashboard.
+    # level dari Node-RED diutamakan
     given_level = str(data.get('fri_level') or '').strip().title()
     level = given_level if np.isfinite(reported_fri) and given_level in ('Low', 'Moderate', 'High', 'Extreme') \
         else core.classify_fri(fri)
     X = pd.DataFrame([core.feature_row(feats)], columns=core.FEATURES, dtype=float)
 
-    # --- skenario
+    # skenario
     sc_model = bundle['models']['scenario']
     probs = dict(zip(sc_model.classes_, sc_model.predict_proba(X)[0]))
     ranked = sorted(probs.items(), key=lambda kv: -kv[1])
     scenario, sc_conf = ranked[0]
 
-    # --- eskalasi & perubahan
+    # eskalasi dan perubahan FRI
     p_high = _proba('high_30m', X) or 0.0
     p_ext = _proba('extreme_30m', X) or 0.0
-    p_high = max(p_high, p_ext)            # Extreme selalu berarti sudah melewati High
-    if fri >= 0.6:
+    p_high = max(p_high, p_ext)            # Extreme pasti melewati High
+    if level in ('High', 'Extreme'):
         p_high = max(p_high, 0.99)
     d = {f'{h}_{q}': _predict(f'fri_delta_{h}_{q}', X) for h in (15, 30) for q in ('q10', 'q50', 'q90')}
-    for h in (15, 30):  # jaga urutan kuantil & batas 0..1
+    for h in (15, 30):  # urutan kuantil dan batas 0..1
         lo, mid, hi = sorted([d[f'{h}_q10'], d[f'{h}_q50'], d[f'{h}_q90']])
         d[f'{h}_q10'], d[f'{h}_q50'], d[f'{h}_q90'] = [float(np.clip(fri + v, 0, 1) - fri) for v in (lo, mid, hi)]
     trend = _trend(d['15_q50'])
@@ -221,7 +218,8 @@ def analyze(data):
     wind_from = core.direction_deg(data.get('wind_direction_deg'), data.get('wind_direction'))
     p_surface = probs.get('WIND_DRIVEN_FIRE', 0.0)
     if scenario in ('EARLY_SMOLDERING', 'ACTIVE_SMOLDERING') and np.isfinite(feats['wind']) and feats['wind'] >= 5:
-        p_surface = max(p_surface, min(0.9, 0.1 * feats['wind'] * (feats['f_hum'] or 0.5)))
+        f_hum = feats['f_hum'] if np.isfinite(feats['f_hum']) else 0.5
+        p_surface = max(p_surface, min(0.9, 0.1 * feats['wind'] * f_hum))
     spread = advisor.spread_estimate(scenario, feats, wind_from, num(data.get('spread_rate_cmph')), p_surface)
     drivers = advisor.drivers_analysis(feats, fri)
 
@@ -248,7 +246,7 @@ def analyze(data):
     rec = advisor.recommend(ctx)
     rec['trigger_summary'] = ' '.join(drivers['notes']) or 'Tidak ada komponen dominan yang melewati ambang.'
 
-    # --- narasi
+    # narasi
     sc_label = core.SCENARIOS[scenario]
     alt = [f'{core.SCENARIOS[k]} ({v:.0%})' for k, v in ranked[1:3] if v >= 0.1]
     share = drivers['contribution_share']
@@ -264,9 +262,12 @@ def analyze(data):
         parts.append(f'Probabilitas eskalasi ke High ≤30 menit: {p_high:.0%}'
                      + (f' (ETA ±{eta_high:.0f} menit).' if eta_high is not None else '.'))
     parts.append(f'Perubahan FRI 30 menit diperkirakan {d["30_q50"]:+.2f} (rentang 80%: {d["30_q10"]:+.2f} s.d. {d["30_q90"]:+.2f}).')
-    if proj.get('co') is not None:
-        parts.append(f'Proyeksi 15 menit: CO {feats["co"]:.0f}→{proj["co"]:.0f} ppm, CH4 {feats["ch4"]:.0f}→{proj["ch4"]:.0f} ppm, '
-                     f'suhu {feats["temp"]:.1f}→{proj["temp"]:.1f} °C, kelembapan {feats["hum"]:.0f}→{proj["hum"]:.0f}%.')
+    proj_text = [f'{name} {feats[k]:.{nd}f}→{proj[k]:.{nd}f}{unit}'
+                 for k, name, nd, unit in (('co', 'CO', 0, ' ppm'), ('ch4', 'CH4', 0, ' ppm'),
+                                           ('temp', 'suhu', 1, ' °C'), ('hum', 'kelembapan', 0, '%'))
+                 if proj.get(k) is not None]
+    if proj_text:
+        parts.append('Proyeksi 15 menit: ' + ', '.join(proj_text) + '.')
     if spread.get('rate_cmph') is not None:
         if spread['mode'] == 'api permukaan':
             parts.append(f'Estimasi rambat api permukaan ±{spread["rate_m_per_min"]} m/menit ke sektor {spread["threat_sector"]}.')
@@ -330,7 +331,7 @@ def analyze(data):
         'recommendations': rec,
         'data_quality': quality,
         'history_points_used': int(feats.get('history_points', 1)),
-        # kolom yang sesuai tabel ml_forecasts
+        # kolom tabel ml_forecasts
         'future_wind_speed': proj.get('wind'),
         'future_wind_direction': data.get('wind_direction'),
         'future_spread_rate_cmph': spread.get('rate_cmph'),
@@ -356,6 +357,10 @@ def _clean(o):
     return o
 
 
+class BadRequest(ValueError):
+    pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, payload):
         body = json.dumps(_clean(payload), ensure_ascii=False, allow_nan=False).encode('utf-8')
@@ -366,35 +371,49 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == '/health':
+        path = self.path.split('?', 1)[0]
+        if path == '/health':
             return self.send_json(200, {'status': 'OK', 'model_loaded': bundle is not None,
                                         'model_version': bundle.get('model_version') if bundle else None,
                                         'forecast_horizon_minutes': 30})
-        if self.path == '/model-info' and bundle:
+        if path == '/model-info' and bundle:
             return self.send_json(200, {k: bundle.get(k) for k in ('model_version', 'trained_at', 'metrics',
                                                                   'training_rows', 'feature_columns', 'scenario_labels')})
         self.send_json(404, {'error': 'Endpoint not found'})
 
     def do_POST(self):
-        if self.path not in ('/predict-forecast', '/analyze'):
+        if self.path.split('?', 1)[0] not in ('/predict-forecast', '/analyze'):
             return self.send_json(404, {'error': 'Endpoint not found'})
         try:
-            length = int(self.headers.get('Content-Length', '0'))
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                raise BadRequest('Content-Length tidak valid') from None
             if length <= 0 or length > 1_000_000:
-                return self.send_json(400, {'error': 'Invalid request body size'})
-            data = json.loads(self.rfile.read(length).decode('utf-8'))
+                raise BadRequest('Ukuran body tidak valid')
+            try:
+                data = json.loads(self.rfile.read(length).decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise BadRequest('Body bukan JSON valid') from None
             if not isinstance(data, dict):
-                raise ValueError('Request harus berupa JSON object.')
-            self.send_json(200, analyze(data))
+                raise BadRequest('Request harus berupa JSON object')
+            try:
+                result = analyze(data)
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
+            self.send_json(200, result)
+        except BadRequest as exc:
+            self.send_json(400, {'forecast_status': 'ERROR', 'error': str(exc)})
         except Exception as exc:
-            self.send_json(500, {'forecast_status': 'ERROR', 'error': str(exc)})
+            print('[ERROR] analyze gagal:', repr(exc), flush=True)
+            self.send_json(500, {'forecast_status': 'ERROR', 'error': 'Kesalahan internal layanan ML'})
 
     def log_message(self, fmt, *args):
-        print('[PyroWatch ML]', fmt % args)
+        print('[PyroWatch ML]', fmt % args, flush=True)
 
 
 if __name__ == '__main__':
     load_model()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f'PyroWatch ML API listening on {PORT}')
+    print(f'PyroWatch ML API listening on {PORT}', flush=True)
     server.serve_forever()

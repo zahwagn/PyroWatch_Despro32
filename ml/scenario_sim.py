@@ -1,23 +1,5 @@
-"""Generator skenario fisik kebakaran gambut (physics-informed synthetic data).
-
-Database PyroWatch saat ini belum memiliki label kejadian lapangan
-(observed_spread_rate_cmph kosong, sebagian besar data adalah kondisi normal
-atau uji simulasi). Model yang hanya dilatih dari data itu belajar
-"mean reversion": setiap FRI tinggi diprediksi turun lagi, karena pada data
-uji nilai tinggi memang hanya muncul sesaat.
-
-Generator ini membuat deret waktu 1 menit untuk tiap skenario dengan dinamika
-yang berbeda walaupun nilai FRI-nya bisa sama, misalnya FRI ~0.5 dapat berasal
-dari (a) cuaca panas-kering tanpa gas, (b) CO naik bertahap (smoldering awal),
-(c) CH4 tinggi tanpa CO (gangguan sensor / sumber non-kebakaran), atau
-(d) sisa kebakaran yang sedang mereda. Dinamika masa depannya berbeda, sehingga
-model belajar membedakan skenario dari komposisi komponen dan tren.
-
-Parameter dinamika didasarkan pada karakteristik di proposal (CO normal
-~0,1 ppm, >50 ppm di titik asap, ambang 35/200 ppm, smoldering gambut lambat
-dan mudah menyala kembali). Model WAJIB dilatih ulang ketika label lapangan
-tersedia (lihat README).
-"""
+# generator deret waktu sintetis per skenario kebakaran gambut (interval 1 menit)
+# latih ulang model saat label lapangan tersedia
 import numpy as np
 
 STEP_MIN = 1.0
@@ -41,7 +23,6 @@ def _ramp(rng, n, start, rate, lo=-np.inf, hi=np.inf, curvature=0.0):
 
 
 def simulate(scenario, rng, n=150):
-    """Kembalikan dict array: temp, hum, co, ch4, wind, label (per menit)."""
     labels = np.array([scenario] * n, dtype=object)
     wind = _ar_wind(rng, n, rng.uniform(0.3, 4.0))
 
@@ -57,7 +38,7 @@ def simulate(scenario, rng, n=150):
         co = np.abs(rng.uniform(0, 20) + _noise(rng, n, 2))
         ch4 = np.abs(rng.uniform(0, 120) + _noise(rng, n, 10))
         wind = _ar_wind(rng, n, rng.uniform(1, 6))
-        # Sebagian kondisi kering berlanjut menjadi penyalaan smoldering.
+        # sebagian kondisi kering berlanjut ke smoldering
         if rng.random() < 0.35:
             k = int(rng.integers(40, n - 30))
             m = n - k
@@ -71,7 +52,7 @@ def simulate(scenario, rng, n=150):
         co_rate = rng.uniform(0.0, 0.3) if rng.random() < 0.25 else rng.uniform(0.6, 4.5)  # 25%: smoldering plateau
         co = _ramp(rng, n, rng.uniform(25, 110), co_rate, hi=450, curvature=rng.uniform(0, 0.02) if co_rate > 0.5 else 0)
         ch4 = _ramp(rng, n, rng.uniform(40, 250), rng.uniform(2, 15), hi=1000)
-        # Pada sebagian kasus pembakaran tidak berkembang (bara kecil, padam sendiri).
+        # sebagian bara padam sendiri
         if rng.random() < 0.25:
             k = int(rng.integers(30, 90))
             co[k:] = np.maximum(co[k] - np.arange(n - k) * rng.uniform(0.5, 2.5), rng.uniform(2, 15))
@@ -79,8 +60,7 @@ def simulate(scenario, rng, n=150):
             labels[k + 10:] = 'DECAYING'
 
     elif scenario == 'ACTIVE_SMOLDERING':
-        # Bara di bawah permukaan tidak selalu menaikkan suhu udara di node (sensor ~1 m di atas tanah),
-        # sehingga suhu udara bisa tetap mendekati normal walaupun CO sudah tinggi dan menetap.
+        # suhu udara di node bisa tetap normal walau CO tinggi
         temp = _ramp(rng, n, rng.uniform(28, 48), rng.uniform(-0.01, 0.05), lo=26, hi=56)
         hum = _ramp(rng, n, rng.uniform(28, 68), rng.uniform(-0.08, 0.02), lo=20, hi=80)
         co = _ramp(rng, n, rng.uniform(150, 320), rng.uniform(-0.3, 2.5), lo=120, hi=600) * (1 + _noise(rng, n, 0.06))
@@ -105,7 +85,7 @@ def simulate(scenario, rng, n=150):
         hum = _ramp(rng, n, rng.uniform(35, 60), rng.uniform(0.1, 0.5), hi=95)
         co = np.maximum(rng.uniform(120, 300) - np.arange(n) * rng.uniform(1.0, 5.0), rng.uniform(3, 20))
         ch4 = np.maximum(rng.uniform(300, 800) - np.arange(n) * rng.uniform(4, 15), rng.uniform(20, 90))
-        # Gambut sering menyala kembali bila pemadaman tidak tuntas.
+        # penyalaan kembali
         if rng.random() < 0.2:
             k = int(rng.integers(70, n - 30))
             co[k:] += _ramp(rng, n - k, 0, rng.uniform(1, 4), hi=350)

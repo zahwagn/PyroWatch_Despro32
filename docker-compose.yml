@@ -17,10 +17,9 @@ services:
     container_name: pyrowatch-nodered
     restart: unless-stopped
     ports:
-      - "1880:1880"
+      - "127.0.0.1:1880:1880"
     volumes:
       - ./node-red/data:/data
-      - ./ml:/ml
     environment:
       - TZ=Asia/Jakarta
     depends_on:
@@ -36,9 +35,9 @@ services:
     container_name: pyrowatch-ml
     restart: unless-stopped
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     volumes:
-      - ./node-red/data/pyrowatch1.db:/data/pyrowatch1.db:ro
+      - ./node-red/data:/data:ro
       - ./ml/models:/app/models
     environment:
       - PYROWATCH_DB=/data/pyrowatch1.db
